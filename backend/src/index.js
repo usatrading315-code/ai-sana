@@ -6,6 +6,9 @@ import { fileURLToPath } from 'url';
 import { ROOT, getConfig, loadEnvFiles, publicStatus } from './config.js';
 import { getServices, runChat } from './chatService.js';
 import { AppError, isUuid, sanitizeError, validateMemoryInput } from './security.js';
+import { authMiddleware, assertDeviceOwnership, issueDeviceToken } from './auth.js';
+import { probeGemini, getGeminiDiagnostics } from './providers.js';
+import { createRateLimiter } from './rateLimit.js';
 
 loadEnvFiles();
 
@@ -41,16 +44,34 @@ export function createApp() {
       },
     })
   );
+  const defaultOrigins = [
+    'https://sana-ai-0ejd.onrender.com',
+    'http://localhost:8080',
+    'http://127.0.0.1:8080',
+    'http://10.0.2.2:8080',
+    'null', // Android WebView loads file:///android_asset/www/index.html
+    'file://',
+  ];
+  const allowedOrigins = new Set(
+    (process.env.SANA_ALLOWED_ORIGINS || defaultOrigins.join(','))
+      .split(',')
+      .map((item) => item.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
   app.use(
     cors({
       origin(origin, callback) {
-        callback(null, origin || '*');
+        if (!origin) return callback(null, '*'); // non-browser clients
+        const normalized = origin.replace(/\/+$/, '');
+        if (allowedOrigins.has(normalized) || allowedOrigins.has('*')) return callback(null, origin);
+        return callback(null, false);
       },
       methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'X-Device-Id'],
+      allowedHeaders: ['Content-Type', 'X-Device-Id', 'Authorization'],
       maxAge: 600,
     })
   );
+  app.use(authMiddleware());
   app.use(express.json({ limit: '12mb' }));
   app.use((req, res, next) => {
     const started = Date.now();
@@ -71,10 +92,51 @@ export function createApp() {
 
   app.get('/api/v1/health', (_req, res) => {
     res.set('Cache-Control', 'no-store');
-    res.json(publicStatus());
+    res.json(publicStatus(getConfig(), { ai: getGeminiDiagnostics() }));
+  });
+
+  const sessionLimiter = createRateLimiter({ windowMs: 60_000, max: 20 });
+  app.post('/api/v1/session', (req, res, next) => {
+    try {
+      const deviceId = assertDeviceOwnership(req, String(req.body?.deviceId || '').trim());
+      const rate = sessionLimiter(`${req.ip || 'local'}:session`);
+      if (!rate.ok) throw new AppError('RATE_LIMIT', `Too many session requests. Try again in ${rate.retryAfter} seconds.`, 429);
+      res.set('Cache-Control', 'no-store');
+      res.json({ ok: true, ...issueDeviceToken(getConfig(), deviceId) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/v1/ai/check', async (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    const liveCfg = getConfig();
+    if (liveCfg.provider !== 'gemini' || !liveCfg.apiKey) {
+      return res.json({ ok: false, provider: liveCfg.provider, configuredModel: liveCfg.model, reason: 'Gemini is not configured.' });
+    }
+    try {
+      const probe = await probeGemini(liveCfg, { force: String(req.query.force) === '1' });
+      res.json({
+        ok: probe.ok,
+        provider: 'gemini',
+        configuredModel: liveCfg.model,
+        activeModel: probe.model || liveCfg.model,
+        httpStatus: probe.status || 0,
+        errorCode: probe.code || '',
+        detail: probe.detail || '',
+        checkedAt: new Date(probe.at).toISOString(),
+      });
+    } catch (error) {
+      next(error);
+    }
   });
 
   const handleChat = async (req, res, next) => {
+    try {
+      assertDeviceOwnership(req, String(req.body?.deviceId || req.body?.device_id || '').trim());
+    } catch (error) {
+      return next(error);
+    }
     const requestId = String(req.body?.requestId || '').slice(0, 80);
     const controller = new AbortController();
     if (requestId) active.set(requestId, controller);
@@ -113,6 +175,7 @@ export function createApp() {
         stopped: result.stopped,
         sources: result.sources,
         webStatus: result.webStatus,
+        searchError: result.searchError,
         knowledge: result.knowledge,
         detectedLanguage: result.detectedLanguage,
         memoryNote: result.memoryNote,
@@ -144,38 +207,38 @@ export function createApp() {
   app.post('/api/assistant/chat/cancel', cancelChat);
 
   app.get('/api/v1/conversations', (req, res) => {
-    const deviceId = requireDevice(req.query.deviceId);
+    const deviceId = requireDevice(req, req.query.deviceId);
     res.json({ conversations: getServices().conversations.list(deviceId) });
   });
 
   app.get('/api/v1/conversations/:id', (req, res) => {
-    const deviceId = requireDevice(req.query.deviceId);
+    const deviceId = requireDevice(req, req.query.deviceId);
     const snapshot = getServices().conversations.snapshot(req.params.id, deviceId);
     if (!snapshot) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'That chat was not found.' } });
     res.json(snapshot);
   });
 
   app.delete('/api/v1/conversations/:id', (req, res) => {
-    const deviceId = requireDevice(req.query.deviceId);
+    const deviceId = requireDevice(req, req.query.deviceId);
     getServices().conversations.remove(req.params.id, deviceId);
     res.json({ ok: true });
   });
 
   app.delete('/api/v1/conversations', (req, res) => {
-    const deviceId = requireDevice(req.query.deviceId);
+    const deviceId = requireDevice(req, req.query.deviceId);
     getServices().conversations.clearDevice(deviceId);
     res.json({ ok: true });
   });
 
   app.get('/api/v1/memory', (req, res) => {
-    const deviceId = requireDevice(req.query.deviceId);
+    const deviceId = requireDevice(req, req.query.deviceId);
     res.json({ memories: getServices().memories.list(deviceId) });
   });
 
   app.post('/api/v1/memory', (req, res, next) => {
     try {
       const input = validateMemoryInput(req.body || {});
-      const item = getServices().memories.add(input.deviceId, input.content);
+      const item = getServices().memories.add(assertDeviceOwnership(req, input.deviceId), input.content);
       res.status(201).json(item);
     } catch (error) {
       next(error);
@@ -185,7 +248,7 @@ export function createApp() {
   app.put('/api/v1/memory/:id', (req, res, next) => {
     try {
       const input = validateMemoryInput(req.body || {});
-      const item = getServices().memories.update(input.deviceId, req.params.id, input.content);
+      const item = getServices().memories.update(assertDeviceOwnership(req, input.deviceId), req.params.id, input.content);
       res.json(item);
     } catch (error) {
       next(error);
@@ -193,27 +256,27 @@ export function createApp() {
   });
 
   app.delete('/api/v1/memory/:id', (req, res) => {
-    const deviceId = requireDevice(req.query.deviceId);
+    const deviceId = requireDevice(req, req.query.deviceId);
     getServices().memories.remove(deviceId, req.params.id);
     res.json({ ok: true });
   });
 
   app.delete('/api/v1/memory', (req, res) => {
-    const deviceId = requireDevice(req.query.deviceId);
+    const deviceId = requireDevice(req, req.query.deviceId);
     getServices().memories.clear(deviceId);
     res.json({ ok: true });
   });
 
   // Task Endpoints
   app.get('/api/v1/tasks', (req, res) => {
-    const deviceId = requireDevice(req.query.deviceId);
+    const deviceId = requireDevice(req, req.query.deviceId);
     const filter = req.query.filter || 'all';
     res.json({ tasks: getServices().tasks.list(deviceId, filter) });
   });
 
   app.post('/api/v1/tasks', (req, res, next) => {
     try {
-      const deviceId = requireDevice(req.body?.deviceId);
+      const deviceId = requireDevice(req, req.body?.deviceId);
       const title = String(req.body?.title || '').trim();
       const priority = req.body?.priority || 'normal';
       const dueDate = req.body?.dueDate || null;
@@ -226,7 +289,7 @@ export function createApp() {
 
   app.put('/api/v1/tasks/:id', (req, res, next) => {
     try {
-      const deviceId = requireDevice(req.body?.deviceId);
+      const deviceId = requireDevice(req, req.body?.deviceId);
       const item = getServices().tasks.update(deviceId, req.params.id, req.body || {});
       res.json(item);
     } catch (error) {
@@ -236,7 +299,7 @@ export function createApp() {
 
   app.post('/api/v1/tasks/:id/toggle', (req, res, next) => {
     try {
-      const deviceId = requireDevice(req.body?.deviceId);
+      const deviceId = requireDevice(req, req.body?.deviceId);
       const item = getServices().tasks.toggle(deviceId, req.params.id);
       res.json(item);
     } catch (error) {
@@ -245,21 +308,21 @@ export function createApp() {
   });
 
   app.delete('/api/v1/tasks/:id', (req, res) => {
-    const deviceId = requireDevice(req.query.deviceId);
+    const deviceId = requireDevice(req, req.query.deviceId);
     getServices().tasks.remove(deviceId, req.params.id);
     res.json({ ok: true });
   });
 
   // Reminder Endpoints
   app.get('/api/v1/reminders', (req, res) => {
-    const deviceId = requireDevice(req.query.deviceId);
+    const deviceId = requireDevice(req, req.query.deviceId);
     const filter = req.query.filter || 'active';
     res.json({ reminders: getServices().reminders.list(deviceId, filter) });
   });
 
   app.post('/api/v1/reminders', (req, res, next) => {
     try {
-      const deviceId = requireDevice(req.body?.deviceId);
+      const deviceId = requireDevice(req, req.body?.deviceId);
       const text = String(req.body?.text || '').trim();
       const triggerTime = req.body?.triggerTime || null;
       const recurring = req.body?.recurring || null;
@@ -272,7 +335,7 @@ export function createApp() {
 
   app.post('/api/v1/reminders/:id/dismiss', (req, res, next) => {
     try {
-      const deviceId = requireDevice(req.body?.deviceId);
+      const deviceId = requireDevice(req, req.body?.deviceId);
       const item = getServices().reminders.dismiss(deviceId, req.params.id);
       res.json(item);
     } catch (error) {
@@ -281,7 +344,7 @@ export function createApp() {
   });
 
   app.delete('/api/v1/reminders/:id', (req, res) => {
-    const deviceId = requireDevice(req.query.deviceId);
+    const deviceId = requireDevice(req, req.query.deviceId);
     getServices().reminders.remove(deviceId, req.params.id);
     res.json({ ok: true });
   });
@@ -337,10 +400,10 @@ export function createApp() {
   return app;
 }
 
-function requireDevice(value) {
+function requireDevice(req, value) {
   const deviceId = String(value || '');
   if (!isUuid(deviceId)) throw new AppError('BAD_REQUEST', 'A valid device id is required.', 400);
-  return deviceId;
+  return assertDeviceOwnership(req, deviceId);
 }
 
 function errorBody(error) {

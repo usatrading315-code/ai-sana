@@ -83,7 +83,9 @@ class MainActivity : AppCompatActivity() {
                 WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
             @Suppress("DEPRECATION")
-            allowUniversalAccessFromFileURLs = true
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
         }
         webView.addJavascriptInterface(bridge, "SanaNative")
         webView.webViewClient = object : WebViewClient() {

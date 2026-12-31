@@ -109,6 +109,13 @@ Open `android/` in Android Studio (JDK 17).
 
 The native shell handles the Android back button, microphone permission, speech recognition, female TTS selection, sharing, and the file picker. Release builds use HTTPS. Debug builds allow cleartext so you can point at a computer on your network.
 
+## Reliability & security (v1.0.1 repairs)
+
+- **Gemini model availability:** Sana queries `GET {AI_BASE_URL}/models` with the configured server key and verifies generation on an available text-capable Gemini model. If `AI_MODEL` is unavailable to that key/project/region (HTTP 404), Sana automatically fails over to another listed Gemini model and logs the exact upstream status (never the key). Check `GET /api/v1/ai/check` to see `configuredModel`, `activeModel` and the last probe result without exposing secrets.
+- **Session tokens:** Web and Android clients call `POST /api/v1/session` with their `deviceId` and receive a signed 30-day token (HMAC derived from the server key or `SANA_SESSION_SECRET`). Tokens are bound to one device; cross-device requests with a token are rejected. Set `SANA_REQUIRE_AUTH=1` to require a token on every API call (recommended after all installed clients are updated).
+- **CORS:** Only the known Sana origins (plus `null` for the Android `file://` WebView) are allowed. Set `SANA_ALLOWED_ORIGINS` as a comma-separated list if you deploy to another domain.
+- **Rate limiting:** 30 chat requests/minute per `deviceId` (independent of proxy IP) and 300/minute globally per instance.
+
 ## Privacy
 
 - The API key is read from the server environment or `AI_API_KEY_FILE`. It is not in the app, not in logs, and not in error text.

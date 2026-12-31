@@ -21,6 +21,35 @@
     return location.protocol === 'file:' && !base();
   }
 
+  let sessionToken = '';
+  let sessionPromise = null;
+
+  async function ensureSession(force = false) {
+    if (sessionToken && !force) return sessionToken;
+    const deviceId = S.store && S.store.deviceId ? S.store.deviceId() : '';
+    if (!deviceId) return '';
+    if (!sessionPromise) {
+      sessionPromise = fetch(url('/api/v1/session'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId }),
+      })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((data) => {
+          sessionToken = data && data.token ? data.token : '';
+          return sessionToken;
+        })
+        .catch(() => '')
+        .finally(() => { sessionPromise = null; });
+    }
+    return sessionPromise;
+  }
+
+  async function authHeaders() {
+    const token = await ensureSession();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  }
+
   async function request(path, options = {}) {
     if (needsServer()) {
       const error = new Error('Connect Sana’s server in Settings. Do not paste an API key here.');
@@ -29,13 +58,18 @@
     }
     let response;
     try {
-      response = await fetch(url(path), {
-        ...options,
-        headers: {
-          'Content-Type': 'application/json',
-          ...(options.headers || {}),
-        },
-      });
+      const headers = { 'Content-Type': 'application/json', ...(await authHeaders()), ...(options.headers || {}) };
+      response = await fetch(url(path), { ...options, headers });
+      if (response.status === 401 && sessionToken) {
+        sessionToken = '';
+        const refreshed = await ensureSession(true);
+        if (refreshed) {
+          response = await fetch(url(path), {
+            ...options,
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${refreshed}`, ...(options.headers || {}) },
+          });
+        }
+      }
     } catch (error) {
       const wrapped = new Error(
         navigator.onLine
@@ -74,11 +108,13 @@
     const controller = new AbortController();
     const stream = typeof ReadableStream !== 'undefined';
     const payload = { ...body, stream };
+    const auth = await authHeaders();
     const responsePromise = fetch(url('/api/v1/chat'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: stream ? 'text/event-stream' : 'application/json',
+        ...auth,
       },
       body: JSON.stringify(payload),
       signal: controller.signal,
