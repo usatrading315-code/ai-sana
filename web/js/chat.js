@@ -394,6 +394,7 @@
               const msg = S.store.updateMessage(assistantId, {
                 sources: meta.sources || [],
                 webStatus: meta.webStatus || 'off',
+                searchError: meta.searchError || '',
                 knowledge: meta.knowledge || 'model',
               });
               patchMessage(msg);

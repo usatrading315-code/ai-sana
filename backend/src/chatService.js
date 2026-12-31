@@ -16,11 +16,15 @@ import {
   extractRemember,
   looksSensitive,
   needsWeb,
+  sanitizeError,
   validateChat,
 } from './security.js';
 import { createRateLimiter } from './rateLimit.js';
 
+// Key by deviceId only: including req.ip breaks limiting behind Cloudflare/Render
+// proxies where the forwarded address can change between requests.
 const limit = createRateLimiter({ windowMs: 60_000, max: 30 });
+const globalLimit = createRateLimiter({ windowMs: 60_000, max: 300 });
 const inFlightRequests = new Map();
 let conversations;
 let memories;
@@ -47,9 +51,11 @@ export function getServices() {
 export async function runChat(rawBody, ctx) {
   const input = validateChat(rawBody);
   const { conversations: convStore, memories: memoryStore, cfg } = stores();
-  const rate = limit(`${ctx.ip || 'local'}:${input.deviceId}`);
-  if (!rate.ok) {
-    throw new AppError('RATE_LIMIT', `Too many requests. Try again in ${rate.retryAfter} seconds.`, 429);
+  const rate = limit(`device:${input.deviceId}`);
+  const globalRate = globalLimit('all-devices');
+  if (!rate.ok || !globalRate.ok) {
+    const retryAfter = Math.max(rate.retryAfter || 0, globalRate.retryAfter || 0);
+    throw new AppError('RATE_LIMIT', `Too many requests. Try again in ${retryAfter} seconds.`, 429);
   }
   if (!cfg.apiKey && cfg.provider !== 'mock') {
     throw new AppError(
@@ -112,6 +118,7 @@ export async function runChat(rawBody, ctx) {
     input.webSearch || input.workTask === 'research' || (!input.regenerate && needsWeb(input.message));
   let sources = [];
   let webStatus = 'off';
+  let searchError = '';
   if (wantWeb) {
     ctx.onStatus?.({ type: 'searching' });
     try {
@@ -120,9 +127,10 @@ export async function runChat(rawBody, ctx) {
         : input.message;
       sources = await searchWeb(querySource, cfg);
       webStatus = sources.length ? 'ok' : 'empty';
-    } catch {
+    } catch (error) {
       webStatus = 'error';
       sources = [];
+      searchError = sanitizeError(error?.message || 'Search provider error');
     }
   }
 
@@ -143,8 +151,7 @@ export async function runChat(rawBody, ctx) {
     !images.length &&
     !input.attachments.length &&
     !wantWeb &&
-    input.mode === 'chat' &&
-    historyBefore.length <= 1; // Only for fresh or single-turn prompts without context dependency
+    input.mode === 'chat'; // Deterministic commands never depend on conversation context
 
   if (allowFast) {
     const fastAnswer = resolveFastLocalResponse(input.message, {
@@ -162,6 +169,7 @@ export async function runChat(rawBody, ctx) {
         stopped: false,
         sources: [],
         webStatus: 'off',
+        searchError: '',
         knowledge: 'local',
         detectedLanguage: detectLanguage(input.message),
         memoryNote,
@@ -269,6 +277,7 @@ export async function runChat(rawBody, ctx) {
     stopped,
     sources: sources.map((item) => ({ title: item.title, url: item.url })),
     webStatus,
+    searchError,
     knowledge: webStatus === 'ok' ? 'web' : 'model',
     detectedLanguage: detectLanguage(latestUser),
     memoryNote,

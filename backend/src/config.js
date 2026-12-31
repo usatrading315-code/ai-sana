@@ -154,7 +154,7 @@ export function visionSupport(cfg) {
   return modelLikelyVision(cfg.visionModel || cfg.model, cfg.provider) ? 'likely' : 'unlikely';
 }
 
-export function publicStatus(cfg = getConfig()) {
+export function publicStatus(cfg = getConfig(), extra = {}) {
   let host = '';
   try {
     const url = new URL(cfg.baseUrl);
@@ -174,5 +174,6 @@ export function publicStatus(cfg = getConfig()) {
     vision: visionSupport(cfg),
     webSearch: cfg.searchProvider === 'duckduckgo' ? 'fallback' : searchReady ? cfg.searchProvider : 'off',
     time: new Date().toISOString(),
+    ...extra,
   };
 }

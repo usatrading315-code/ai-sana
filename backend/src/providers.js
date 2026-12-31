@@ -132,13 +132,14 @@ async function streamAnthropic({ cfg, model, messages, images, signal, onToken }
   });
 }
 
-function logUpstream(status, detail, model) {
+function logUpstream(status, detail, model, endpoint = '') {
   console.log(JSON.stringify({
     event: 'upstream',
     provider: 'gemini',
     httpStatus: Number(status) || 0,
     model: String(model || ''),
-    reason: sanitizeError(detail).slice(0, 240),
+    endpoint: String(endpoint || ''),
+    reason: sanitizeError(detail).slice(0, 400),
   }));
 }
 
@@ -175,10 +176,148 @@ function logUpstreamException(error) {
 }
 
 function geminiAuthFailure(detail) {
-  return /api key not valid|api key invalid|permission denied|unregistered caller|invalid api key/i.test(sanitizeError(detail));
+  // Key-specific failures only. Generic "permission denied" can also mean the
+  // project/key cannot access a particular model — that is a MODEL error.
+  return /api key not valid|api key invalid|invalid api key|unregistered caller/i.test(sanitizeError(detail));
 }
 
-async function streamGemini({ cfg, model, messages, images, signal, onToken, attempt = 0 }) {
+// Model availability differs per Google project, API key, region and API version.
+// Discover the models the *configured key* can actually list, then verify with a
+// real generateContent call instead of trusting a hard-coded model name.
+const GEMINI_CANDIDATE_ORDER = [
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-pro-preview',
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-2.0-flash',
+];
+const MODEL_LIST_TTL_MS = 10 * 60 * 1000;
+const PROBE_TTL_MS = 5 * 60 * 1000;
+let modelListCache = { at: 0, models: [], host: '' };
+let resolvedGeminiModel = '';
+let probeCache = { at: 0, ok: false, code: '', status: 0, model: '', detail: '' };
+let probeInFlight = null;
+
+export function getGeminiDiagnostics() {
+  return {
+    activeModel: resolvedGeminiModel || '',
+    probe: probeCache.ok
+      ? { ok: true, model: probeCache.model, checkedAt: new Date(probeCache.at).toISOString() }
+      : probeCache.at
+        ? { ok: false, code: probeCache.code, status: probeCache.status, model: probeCache.model, reason: probeCache.detail, checkedAt: new Date(probeCache.at).toISOString() }
+        : null,
+  };
+}
+
+function geminiModelsUrl(baseUrl) {
+  const fallback = 'https://generativelanguage.googleapis.com/v1beta/models';
+  let base = String(baseUrl || fallback).trim();
+  try {
+    const url = new URL(base);
+    url.username = '';
+    url.password = '';
+    url.search = '';
+    url.hash = '';
+    let p = url.pathname.replace(/\/+$/, '');
+    if (/\/models\/[^/]+$/.test(p)) p = p.replace(/\/models\/[^/]+$/, '/models');
+    else if (!p.endsWith('/models')) p += '/models';
+    url.pathname = p;
+    return url.toString();
+  } catch {
+    return fallback;
+  }
+}
+
+export function scoreGeminiModel(name) {
+  const model = String(name || '').replace(/^models\//, '');
+  if (!/^gemini-/i.test(model)) return -1;
+  if (/embed|imagen|veo|tts|speech|image|aqa|roboflow|learnlm|computer-use|cyber/i.test(model)) return -1;
+  const idx = GEMINI_CANDIDATE_ORDER.indexOf(model);
+  return idx >= 0 ? 1000 - idx : 100;
+}
+
+async function discoverGeminiModels(cfg) {
+  const host = geminiModelsUrl(cfg.baseUrl);
+  if (modelListCache.models.length && modelListCache.host === host && Date.now() - modelListCache.at < MODEL_LIST_TTL_MS) {
+    return modelListCache.models;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const url = geminiModelsUrl(cfg.baseUrl);
+    const response = await fetch(url, {
+      headers: { 'x-goog-api-key': cfg.apiKey, Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      logUpstream(response.status, sanitizeError(await response.text()), 'models.list', new URL(url).pathname);
+      return modelListCache.models || [];
+    }
+    const data = await response.json();
+    const models = (Array.isArray(data?.models) ? data.models : [])
+      .filter((item) => (item?.supportedGenerationMethods || []).includes('generateContent'))
+      .map((item) => String(item.name || '').replace(/^models\//, ''))
+      .filter((name) => scoreGeminiModel(name) >= 0)
+      .sort((a, b) => scoreGeminiModel(b) - scoreGeminiModel(a));
+    modelListCache = { at: Date.now(), models, host };
+    return models;
+  } catch (error) {
+    diagnosticText(error?.message || 'model discovery failed');
+    return modelListCache.models || [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function candidateGeminiModels(cfg, limit = 6) {
+  const configured = [cfg.model, cfg.visionModel].filter(Boolean);
+  const discovered = await discoverGeminiModels(cfg);
+  // Prioritise models this key actually lists, then the static fallback chain.
+  const all = [...configured, ...discovered, ...GEMINI_CANDIDATE_ORDER];
+  const seen = new Set();
+  const out = [];
+  for (const name of all) {
+    const clean = String(name || '').replace(/^models\//, '');
+    if (!clean || scoreGeminiModel(clean) < 0 || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+export async function streamGemini({ cfg, model, messages, images, signal, onToken, maxCandidates = 6 }) {
+  const candidates = await candidateGeminiModels(cfg, maxCandidates);
+  let lastError = null;
+  for (const candidate of candidates) {
+    if (signal?.aborted) throw abortError();
+    try {
+      await streamGeminiModel({ cfg, model: candidate, messages, images, signal, onToken });
+      resolvedGeminiModel = candidate;
+      return;
+    } catch (error) {
+      const status = Number(error?.httpStatus) || 0;
+      const detail = String(error?.upstreamDetail || '');
+      const switchable =
+        status === 404 ||
+        (status === 403 && /permission denied|not available|denied access|does not have permission/i.test(detail));
+      if (switchable) {
+        console.log(JSON.stringify({ event: 'gemini-model-fallback', failedModel: candidate, httpStatus: status, nextCandidate: candidates[candidates.indexOf(candidate) + 1] || null }));
+        lastError = error;
+        continue;
+      }
+      throw error;
+    }
+  }
+  if (lastError) throw lastError;
+  throw new AppError('MODEL', 'The configured model was not found. Check AI_MODEL on the server.', 502);
+}
+
+async function streamGeminiModel({ cfg, model, messages, images, signal, onToken, attempt = 0 }) {
   const system = messages.filter((item) => item.role === 'system').map((item) => item.content).join('\n\n');
   const contents = toGemini(messages.filter((item) => item.role !== 'system'), images);
   const url = attempt < 2 ? geminiStreamUrl(cfg.baseUrl, model) : geminiGenerateUrl(cfg.baseUrl, model);
@@ -199,7 +338,7 @@ async function streamGemini({ cfg, model, messages, images, signal, onToken, att
   });
   if (!response.ok) {
     const detail = sanitizeError(await response.text());
-    logUpstream(response.status, detail, model);
+    logUpstream(response.status, detail, model, new URL(url).pathname);
     if (images?.length && response.status === 400 && /image|inline|mime|unsupported|invalid/i.test(detail)) {
       throw new AppError(
         'UNSUPPORTED_FILE',
@@ -208,20 +347,67 @@ async function streamGemini({ cfg, model, messages, images, signal, onToken, att
       );
     }
     if (attempt < 2 && response.status === 400 && !geminiAuthFailure(detail)) {
-      return streamGemini({ cfg, model, messages, images, signal, onToken, attempt: attempt + 1 });
+      return streamGeminiModel({ cfg, model, messages, images, signal, onToken, attempt: attempt + 1 });
     }
     // Bounded exponential backoff with jitter for transient upstream 503 / 429
     if (attempt < 2 && (response.status === 503 || response.status === 429) && !signal?.aborted) {
       const delayMs = Math.min(1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 200), 2500);
       await new Promise((r) => setTimeout(r, delayMs));
-      return streamGemini({ cfg, model, messages, images, signal, onToken, attempt: attempt + 1 });
+      return streamGeminiModel({ cfg, model, messages, images, signal, onToken, attempt: attempt + 1 });
     }
-    throw new AppError(codeForStatus(response.status, detail), upstreamMessage(response.status, detail), statusFor(response.status, detail));
+    const error = new AppError(codeForStatus(response.status, detail), upstreamMessage(response.status, detail), statusFor(response.status, detail));
+    error.httpStatus = response.status;
+    error.upstreamDetail = detail;
+    throw error;
   }
   const collected = await readGeminiBody(response, signal, onToken);
   throwIfAborted(signal);
   if (!collected.text.trim()) {
     throw new AppError('EMPTY', geminiEmptyMessage(collected.blocked, collected.finish), 502);
+  }
+}
+
+export async function probeGemini(cfg, { force = false } = {}) {
+  if (!force && probeCache.ok && Date.now() - probeCache.at < PROBE_TTL_MS) return probeCache;
+  if (probeInFlight) return probeInFlight;
+  probeInFlight = (async () => {
+    try {
+      const probeCfg = { ...cfg, timeoutMs: Math.min(cfg.timeoutMs, 12000) };
+      await streamGemini({
+        cfg: probeCfg,
+        model: cfg.model,
+        messages: [
+          { role: 'system', content: 'Reply with OK only.' },
+          { role: 'user', content: 'Say OK.' },
+        ],
+        images: [],
+        maxCandidates: 3,
+        onToken() {},
+      });
+      probeCache = {
+        at: Date.now(),
+        ok: true,
+        code: '',
+        status: 200,
+        model: resolvedGeminiModel || cfg.model,
+        detail: '',
+      };
+    } catch (error) {
+      probeCache = {
+        at: Date.now(),
+        ok: false,
+        code: error?.code || 'SERVER',
+        status: Number(error?.httpStatus) || 0,
+        model: resolvedGeminiModel || cfg.model,
+        detail: sanitizeError(error?.upstreamDetail || error?.message || ''),
+      };
+    }
+    return probeCache;
+  })();
+  try {
+    return await probeInFlight;
+  } finally {
+    probeInFlight = null;
   }
 }
 
@@ -514,12 +700,12 @@ function statusFor(status, detail = '') {
   return 502;
 }
 
-function upstreamMessage(status, detail) {
+export function upstreamMessage(status, detail) {
   const clean = sanitizeError(detail);
   if (status === 401 || status === 403 || geminiAuthFailure(clean)) {
     return 'The AI service rejected the server credentials. Check GEMINI_API_KEY on the server. The key is not shown here.';
   }
-  if (status === 404) return 'The configured model was not found. Check AI_MODEL on the server.';
+  if (status === 404) return 'Gemini refused this model for the configured API key or API version. Sana is trying other available models; if none work, check the key’s model access in Google AI Studio.';
   if (status === 429) return 'The AI service is busy right now. Your message is still here — retry in a moment.';
   if (/timeout|timed out/i.test(clean)) return 'The AI service took too long. Your message is still here — tap Retry.';
   if (status === 0 && /fetch failed|network|ENOTFOUND|ECONNREFUSED/i.test(clean)) {
